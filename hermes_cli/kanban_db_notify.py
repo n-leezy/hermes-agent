@@ -7,6 +7,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -15,6 +16,7 @@ from typing import Any
 from typing import Iterable
 from typing import Mapping
 from typing import Optional
+from typing import Protocol
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -203,6 +205,14 @@ def list_notify_subs(
     return out
 
 
+class NotifySubsObserver(Protocol):
+    """Optional read-only hook around the count; a None preflight state skips ``observe``."""
+
+    def preflight(self, raw_path: Path, resolved_path: Path) -> Any: ...
+
+    def observe(self, conn: sqlite3.Connection, preflight_state: Any) -> None: ...
+
+
 def count_notify_subs(
     db_path: Optional[Path] = None,
     *,
@@ -212,6 +222,7 @@ def count_notify_subs(
     platform: Optional[str] = None,
     chat_id: Optional[str] = None,
     thread_id: Optional[str] = None,
+    observer: Optional[NotifySubsObserver] = None,
 ) -> int:
     """Count ``kanban_notify_subs`` rows via a read-only connection — the
     notifier's cheap zero-subscription early exit. Unlike :func:`connect` it
@@ -220,6 +231,10 @@ def count_notify_subs(
     counts as zero; platform matches case-insensitively (as notifier routing),
     chat/thread exactly. Raises :class:`sqlite3.Error` if the DB exists but is
     unreadable — callers pick their own fallback.
+
+    ``observer`` sees the resolved path before the open and the same connection after
+    a successful count. It is skipped for an explicit ``db_path``, and its failures
+    never change the result.
     """
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
     if not path.exists():
@@ -243,15 +258,30 @@ def count_notify_subs(
     query = "SELECT COUNT(*) FROM kanban_notify_subs"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    resolved_path = path.resolve()
+    preflight_state = None
+    if observer is not None and db_path is None:
+        # Raising from either hook would send the notifier to its writable fallback.
+        with contextlib.suppress(Exception):
+            preflight_state = observer.preflight(path, resolved_path)
+    conn = sqlite3.connect(resolved_path.as_uri() + "?mode=ro", uri=True)
     try:
+        cur = None
         try:
-            row = conn.execute(query, params).fetchone()
+            cur = conn.execute(query, params)
+            row = cur.fetchone()
         except sqlite3.OperationalError as exc:
             if "no such table" in str(exc).lower():
                 return 0
             raise
-        return int(row[0]) if row else 0
+        finally:
+            if cur is not None:
+                cur.close()
+        count = int(row[0]) if row else 0
+        if observer is not None and preflight_state is not None:
+            with contextlib.suppress(Exception):
+                observer.observe(conn, preflight_state)
+        return count
     finally:
         conn.close()
 
