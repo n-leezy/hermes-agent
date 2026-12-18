@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 from functools import partial
 from pathlib import Path
@@ -296,9 +297,20 @@ class _Collector:
     def _board_has_subs(self, slug: str) -> bool:
         """Cheap read-only probe before the writable connect() (schema init, WAL
         sidecars, checkpoints); a probe failure falls back to the writable open."""
+        kwargs: dict[str, Any] = {
+            "board": slug, "notifier_profiles": self.notifier_profiles, "include_unowned": self.include_unowned}
+        if slug == self.kb.DEFAULT_BOARD and os.environ.get("HQ_HERMES_EXPORT_ENABLED") == "1":
+            try:
+                from gateway.kanban_export_observer import make_export_observer
+                observer = make_export_observer()
+            # health: allow BLE001 -- any setup failure only drops the export, never the probe; its text stays unlogged
+            except Exception:
+                observer = None
+                logger.debug("kanban export: skip_setup")
+            if observer is not None:
+                kwargs["observer"] = observer
         try:
-            count = _kbn().count_notify_subs(
-                board=slug, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
+            count = _kbn().count_notify_subs(**kwargs)
         except Exception as exc:
             logger.debug("kanban notifier: read-only subscription probe failed "
                          "for board %s (%s); falling back to writable open", slug, exc)
