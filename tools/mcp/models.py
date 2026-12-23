@@ -52,6 +52,8 @@ class MCPRuntimeStore:
     parallel_safe: set[ServerKey] = field(default_factory=set)
     tool_server_names: dict[str, str] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    loop_lifecycle: threading.RLock = field(default_factory=threading.RLock)
+    active_probes: int = 0
     loop: Optional[asyncio.AbstractEventLoop] = None
     thread: Optional[threading.Thread] = None
 

@@ -122,6 +122,10 @@ def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
 
 
 def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
+    return _wait_for_mcp_call(_submit_mcp_call(coro_or_factory), timeout)
+
+
+def _submit_mcp_call(coro_or_factory):
     from agent.async_utils import safe_schedule_threadsafe  # health: allow PLC0415 -- avoid runtime<->agent startup import
 
     loop = _running_loop()
@@ -133,6 +137,10 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
     future = safe_schedule_threadsafe(coro, loop, logger=logger, log_message="MCP scheduling failed")
     if future is None:
         raise RuntimeError("MCP event loop unavailable (failed to schedule)")
+    return future
+
+
+def _wait_for_mcp_call(future, timeout):
     start_time = time.monotonic()
     deadline = None if timeout is None else start_time + timeout
     while True:
@@ -350,25 +358,93 @@ def _signal_reconnect_and_wait(
     )
 
 
-def _ensure_mcp_loop():
-    
-    with _store.lock:
-        if _store.loop is not None and _store.loop.is_running():
-            return
-        loop = _store.loop = asyncio.new_event_loop()
+def _start_mcp_loop() -> tuple[asyncio.AbstractEventLoop, threading.Thread]:
+    # Keep startup private: a late worker must never publish over a retry.
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    failure = None
+
+    def run() -> None:
+        nonlocal failure
+        try:
+            loop.run_forever()
+        except BaseException as exc:
+            if ready.is_set():
+                raise
+            failure = exc
+        finally:
+            # Only the worker knows when a delayed run_forever is safe to close.
+            loop.close()
+            ready.set()
+
+    try:
         loop.set_exception_handler(_mcp_loop_exception_handler)
-        _store.thread = threading.Thread(target=loop.run_forever, name="mcp-event-loop", daemon=True)
-        _store.thread.start()
+        loop.call_soon(ready.set)
+        thread = threading.Thread(target=run, name="mcp-event-loop", daemon=True)
+        thread.start()
+    except BaseException:
+        loop.close()
+        raise
+    try:
+        if not ready.wait(timeout=3.0) and thread.is_alive():
+            raise TimeoutError("MCP event loop startup timed out after 3s")
+        if not loop.is_running() or not thread.is_alive():
+            raise RuntimeError("MCP event loop exited during startup") from failure
+    except BaseException:
+        # Queue even before is_running(): a stalled worker may start later.
+        if thread.is_alive():
+            with contextlib.suppress(RuntimeError):  # raced worker close
+                loop.call_soon_threadsafe(loop.stop)
+        elif not loop.is_closed():  # thread died before entering run()
+            loop.close()
+        raise
+    return loop, thread
+
+
+def _ensure_mcp_loop() -> asyncio.AbstractEventLoop:
+    with _store.loop_lifecycle:
+        loop = _running_loop()
+        if loop is not None:
+            return loop
+        loop, thread = _start_mcp_loop()
+        with _store.lock:
+            _store.loop, _store.thread = loop, thread
+        return loop
+
+
+def _run_mcp_probe(factory, *, timeout: float) -> None:
+    """Own the loop through probe completion without serializing the probes."""
+    loop = None
+    try:
+        with _store.loop_lifecycle:
+            loop = _ensure_mcp_loop()
+            _store.active_probes += 1
+            future = _submit_mcp_call(factory)
+        _wait_for_mcp_call(future, timeout)
+    finally:
+        with _store.loop_lifecycle:
+            # Explicit shutdown may already have retired this generation.
+            if loop is not None and loop is _store.loop:
+                _store.active_probes -= 1
+                if not _store.active_probes:
+                    _stop_mcp_loop_if_idle()
 
 
 def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
-    
+    # Draining tasks need the store lock. Keep replacement loops out until
+    # process-wide OAuth and stdio cleanup finishes, without holding that lock.
+    with _store.loop_lifecycle:
+        return _stop_mcp_loop_locked(only_if_idle=only_if_idle)
+
+
+def _stop_mcp_loop_locked(*, only_if_idle: bool) -> bool:
     with _store.lock:
-        if only_if_idle and (_store.servers or _store.connecting):
-            logger.debug("Leaving MCP event loop running; active servers are registered or connecting")
+        if only_if_idle and (_store.servers or _store.connecting or _store.active_probes):
+            logger.debug("Leaving MCP event loop running; servers or probes are active")
             return False
         loop, thread = _store.loop, _store.thread
         _store.loop = _store.thread = None
+        _store.active_probes = 0
     if loop is None:
         return True
     future = None
@@ -401,7 +477,8 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
         if thread.is_alive():
             logger.warning("MCP event loop thread did not stop within 5.0s")
     try:
-        loop.close()
+        if not loop.is_closed():
+            loop.close()
     except Exception as exc:
         logger.warning("Unable to close MCP event loop cleanly: %s", exc)
     from tools.mcp.auth.coordinator import get_manager as _get_oauth_manager  # health: allow PLC0415 -- avoid runtime<->auth.coordinator cycle
