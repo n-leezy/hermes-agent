@@ -275,6 +275,17 @@ def _adopt_server(name: str, server: _conn.MCPServerTask) -> None:
         _store.scope_keys[key] = _models._mcp_registry_scope()
 
 
+def _ensure_discovery_loop(names) -> None:
+    # No discovery task will run to release these reservations on startup failure.
+    try:
+        _loop._ensure_mcp_loop()
+    except BaseException:
+        with _store.lock:
+            for name in names:
+                _store.connecting.discard(_resolve_server_key(name))
+        raise
+
+
 def _ensure_lazy_server_connected(server_name: str) -> bool:
     """Connect a lazily-registered server on demand (sync; blocks). Honours the cooldown and the
     ``_server_connecting`` dedup set; routes through ``_discover_and_register_server`` so
@@ -307,7 +318,7 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
         _store.connecting.add(key)
         _store.connect_errors.pop(key, None)
     logger.info("MCP server '%s': lazy start on first use", server_name)
-    _loop._ensure_mcp_loop()
+    _ensure_discovery_loop((server_name,))
     connect_timeout = config.get("connect_timeout", _models._DEFAULT_CONNECT_TIMEOUT)
     try:
         _loop._run_on_mcp_loop(lambda: _discover_and_register_server(server_name, config),
@@ -595,7 +606,7 @@ def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
             logger.info("MCP: registered %d lazy tool(s) from schema cache (no processes spawned)",
                         lazy_registered)
         return _registration._existing_tool_names()
-    _loop._ensure_mcp_loop()
+    _ensure_discovery_loop(new_servers)
     _run_discovery_pass(new_servers)
     _log_summary("MCP: registered", new_servers, lazy_tools=lazy_registered, lazy_servers=lazy_server_count)
     return _registration._existing_tool_names()
@@ -1077,7 +1088,6 @@ def probe_mcp_server_tools() -> dict[str, list[tuple]]:
         enabled = {k: v for k, v in (_config._load_mcp_config() or {}).items() if mcp_server_enabled(v)}
     if not enabled:
         return {}
-    _loop._ensure_mcp_loop()
     result: dict[str, list[tuple]] = {}
     probed_servers: list[_conn.MCPServerTask] = []
 
@@ -1095,11 +1105,9 @@ def probe_mcp_server_tools() -> dict[str, list[tuple]]:
         await asyncio.gather(*(s.shutdown() for s in probed_servers), return_exceptions=True)
 
     try:
-        _loop._run_on_mcp_loop(_probe_all, timeout=120)
+        _loop._run_mcp_probe(_probe_all, timeout=120)
     except Exception as exc:
         logger.debug("MCP probe failed: %s", exc)
-    finally:
-        _lifecycle._stop_mcp_loop_if_idle()
     return result
 
 
